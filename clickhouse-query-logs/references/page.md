@@ -23,6 +23,9 @@ the queries are in [queries.md](queries.md).
 Order: title and one line → service cards → data-flow diagram → deep dives (writer, then
 readers) → blind spots, collapsed.
 
+The blind spots end with the heavy passes skipped for lack of headroom (Q0b) and one line per
+service on what the read cost (Q12): queries, CPU-seconds, the heaviest query and its memory.
+
 ## Service cards
 
 One card per compute service, in this order: writer, user-facing readers, background
@@ -148,6 +151,8 @@ block answers the same question, what stops this service getting smaller, in the
 - **A swatch legend** in the block itself: typical, busy times, highest point (CPU as the
   autoscaler's 10-minute median), free RAM (free for ClickHouse, used meanwhile to cache
   files; never "unused"), cache hit rate.
+- **Size outside the range** (Q11j), when there is any: when it runs above the maximum, the
+  share of the paid vCPU-hours used, and the replicas that idled.
 - **What the autoscaler sees** (Q11e): the 3-hour CPU peaks against the scale-down line,
   what the peak asks for (peak / 0.53 vCPU, at 4 GiB each) against the autoscaling range,
   what holds the size (minimum, maximum, steady load, or a named spiking job), and what RAM
@@ -195,6 +200,7 @@ Writer checks:
 | Batching | Q10d | A table gets several parts a second of only a few rows each |
 | Cache | Q11f | Usually not a factor: the writer reads little through a cache |
 | Errors | Q9, Q10f | Failed inserts or merges. Dedup drops are not failures |
+| Scaling above the range | Q11j | It runs above its configured maximum (on a schedule or before a range change) and uses little of it: give the hours, the vCPU-hours paid and used, and the replicas that idled. A job bigger than the maximum that always gets a larger size is Fine, not Blocks; mark the scale-up Costly when it's mostly unused |
 
 Reader checks:
 
@@ -205,6 +211,7 @@ Reader checks:
 | Spikes | Q10a peaks, Q11c | A peak in the charts lines up with a job. Name it, its schedule and what it costs; say if it fits |
 | Cache | Q11f, Q11h | Data leaves the disk cache soon after it arrives and a real share of reads miss. Misses with nothing evicted are cold starts, not size |
 | Errors | Q9 | Memory-limit errors, timeouts or failures that point at the size. Bad parameters are not |
+| Scaling above the range | Q11j | As for the writer |
 
 ### Readers: comparison table and top queries
 

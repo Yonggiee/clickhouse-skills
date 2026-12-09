@@ -14,6 +14,9 @@ Conventions:
   `clusterAllReplicas('default', system.metric_log)` live on every service.
 - A service whose replicas restart often rotates its logs to `<log>_<N>`. Read them
   together with `clusterAllReplicas('default', merge('system', '^<log>(_\\d+)?$'))`.
+- `BUDGET` = `SETTINGS max_threads = 2, max_memory_usage = 2147483648, max_execution_time = 120, priority = 10`.
+  Append it to every pass (`max_threads = 4` on replicas of 16 vCPU or more); the queries below
+  leave it out to stay short. See SKILL.md, "Stay light on the services you read".
 - Swap the time filter as needed. Keep it first in `WHERE`.
 - Don't name an alias `sample`, `final` or other keywords. The parser rejects them.
 - Grafana caps results at 1000 rows and may cap execution at ~14 s. If a pass times out,
@@ -55,6 +58,30 @@ say so at the top of the report: the 7-day passes then cover only that span.
 **Size the window from the rate.** Divide `count()` for the last hour by 3,600. Above ~100
 queries/s, run Q1–Q5 over 1 hour, not 24: a quiet service handles 24 h passes in under a
 second, a busy one needs 1 h windows.
+
+## Q0b Headroom before the heavy passes
+
+Run first on every service, and again before each heavy pass. ClickHouse Cloud stops queries
+at about 90% of the replica's memory, so `headroom_gib` is what is left before something gets
+stopped.
+
+```sql
+SELECT hostName() AS h,
+       maxIf(value, metric = 'CGroupMaxCPU') AS vcpu,
+       round(avgIf(value, metric = 'CGroupUserTime') + avgIf(value, metric = 'CGroupSystemTime'), 1) AS cores_now,
+       round(maxIf(value, metric = 'CGroupMemoryTotal') / 1073741824) AS replica_gib,
+       round(maxIf(value, metric = 'TrackedMemory') / 1073741824, 1) AS used_gib,
+       round(0.9 * replica_gib - used_gib, 1) AS headroom_gib
+FROM AMLOG
+WHERE event_date >= today() - 1 AND event_time >= now() - INTERVAL 10 MINUTE
+  AND metric IN ('CGroupMaxCPU', 'CGroupUserTime', 'CGroupSystemTime', 'CGroupMemoryTotal', 'TrackedMemory')
+GROUP BY h ORDER BY h
+```
+
+Any replica with `headroom_gib` under ~4, or `cores_now` above `0.75 × vcpu`: run only the
+24 h passes on that service and list the heavy ones you skipped. Queries land on any replica,
+so the tightest replica decides. Headroom moves: a writer at 4 GiB one minute can be at 0.5
+the next.
 
 ## Q1 Actors
 
@@ -1009,3 +1036,112 @@ shows the current log starting today, the service restarted or woke from idle: r
 `merge('system', '^query_log(_\\d+)?$')` to see a full day.
 
 Only for quiet services. On a busy one the longest gap is seconds: it never idles.
+
+### Q11j Sizes outside the configured range
+
+Works on any service, the writer included. The services list gives only today's range, so
+compare each replica-minute's size with today's maximum (`maxReplicaMemoryGb / 4` vCPU). Set
+`max_vcpu` and the start date. Minutes above the maximum are paid for whether used or not.
+Buckets run noon to noon so a night's scale-up stays in one row; the bucket's date is the
+evening it started.
+
+```sql
+WITH 8 AS max_vcpu,
+c AS (
+  SELECT hostName() AS h, toStartOfMinute(event_time) AS t,
+         avgIf(value, metric = 'CGroupUserTime') + avgIf(value, metric = 'CGroupSystemTime') AS cores,
+         maxIf(value, metric = 'CGroupMaxCPU') AS vcpu
+  FROM clusterAllReplicas('default', merge('system', '^asynchronous_metric_log(_\\d+)?$'))
+  WHERE event_date >= today() - 3
+    AND metric IN ('CGroupUserTime', 'CGroupSystemTime', 'CGroupMaxCPU')
+  GROUP BY h, t),
+m AS (
+  SELECT hostName() AS h, toStartOfMinute(event_time) AS t,
+         max(CurrentMetric_MemoryTracking - CurrentMetric_PageCacheBytes) / 1073741824 AS ram
+  FROM clusterAllReplicas('default', merge('system', '^metric_log(_\\d+)?$'))
+  WHERE event_date >= today() - 3
+  GROUP BY h, t),
+j AS (
+  SELECT c.h AS h, c.t AS t, c.cores AS cores, c.vcpu AS vcpu, m.ram AS ram,
+         median(c.cores) OVER (PARTITION BY c.h ORDER BY c.t ROWS BETWEEN 9 PRECEDING AND CURRENT ROW) AS med10
+  FROM c INNER JOIN m ON c.h = m.h AND c.t = m.t)
+SELECT toDate(t - INTERVAL 12 HOUR) AS evening, h,
+       round(countIf(vcpu > max_vcpu) / 60, 1) AS hours_above_max,
+       min(if(vcpu > max_vcpu, t, NULL)) AS from_t,
+       max(if(vcpu > max_vcpu, t, NULL)) AS to_t,
+       max(vcpu) AS top_vcpu,
+       round(sumIf(vcpu, vcpu > max_vcpu) / 60) AS vcpu_hours_paid,
+       round(sumIf(cores, vcpu > max_vcpu) / 60, 1) AS core_hours_used,
+       round(maxIf(med10, vcpu > max_vcpu), 1) AS peak_med10,
+       round(maxIf(ram, vcpu > max_vcpu), 1) AS peak_ram_gib
+FROM j
+GROUP BY evening, h
+HAVING hours_above_max > 0
+ORDER BY evening, h
+```
+
+Reading it:
+- `from_t` at the same minute on several days (say 22:01 every evening) is a **schedule**. A
+  single step, above the maximum before some hour and never after, is a **range that was
+  changed** in the window. Rotated logs reach back further than the services list: say which
+  it is, and that the logs don't say who set it.
+- `core_hours_used / vcpu_hours_paid` is the share used. Sum the paid and used hours over the
+  replicas for the total.
+- One replica with a high `peak_med10` and the others low means the work lands on one
+  replica: a query runs on one replica, but every replica gets scaled.
+- `peak_med10 / 0.53` is the size the autoscaler would choose for the busiest replica. A
+  `peak_med10` under `0.375 × top_vcpu` would let even that replica scale down.
+- `peak_ram_gib` against `top_vcpu × 4` GiB says whether memory needed the size.
+- Scales over 3 days in about a minute on a busy writer. Keep the window short.
+
+**The size each run of a job got.** Before writing that a job can't fit, join its runs to the
+size of the replica they ran on. Use the `hostname` column on both logs, not `hostName()`: a
+replica that has since been replaced still has rows under its old name.
+
+```sql
+WITH runs AS (
+  SELECT hostname AS h, query_start_time AS started, errorCodeToName(exception_code) AS err,
+         round(memory_usage / 1073741824, 1) AS query_gib
+  FROM clusterAllReplicas('default', merge('system', '^query_log(_\\d+)?$'))
+  WHERE event_date >= today() - 7 AND type IN ('QueryFinish', 'ExceptionWhileProcessing')
+    AND is_initial_query AND query_kind = 'Insert' AND query LIKE '%<model or table>%'),
+sz AS (
+  SELECT hostname AS h, toStartOfMinute(event_time) AS t,
+         maxIf(value, metric = 'CGroupMaxCPU') AS vcpu,
+         round(maxIf(value, metric = 'CGroupMemoryTotal') / 1073741824) AS replica_gib
+  FROM clusterAllReplicas('default', merge('system', '^asynchronous_metric_log(_\\d+)?$'))
+  WHERE event_date >= today() - 7 AND metric IN ('CGroupMaxCPU', 'CGroupMemoryTotal')
+    AND (hostname, toStartOfMinute(event_time)) IN (SELECT h, toStartOfMinute(started) FROM runs)
+  GROUP BY h, t)
+SELECT runs.started, runs.err, runs.query_gib, sz.vcpu, sz.replica_gib
+FROM runs LEFT JOIN sz ON runs.h = sz.h AND toStartOfMinute(runs.started) = sz.t
+ORDER BY runs.started
+```
+
+Every run on a size above the maximum and finishing means the job is covered: report it as
+Fine and judge the scale-up instead. Runs that are missing on a day mean the job never started:
+look for a failed upstream step in the same job, not for a memory error on this one. Empty
+`vcpu` means that replica's metric log is gone. This takes about 2 minutes over 7 days on a
+busy writer.
+
+## Q12 What this read cost
+
+Run last on each service, with the time you started. It counts your own queries: the login
+the tool connects as, from the start of the run.
+
+```sql
+SELECT count() AS queries,
+       round(sum(ProfileEvents['UserTimeMicroseconds'] + ProfileEvents['SystemTimeMicroseconds']) / 1e6) AS cpu_s,
+       round(max(ProfileEvents['UserTimeMicroseconds'] + ProfileEvents['SystemTimeMicroseconds']) / 1e6) AS max_cpu_s,
+       round(max(query_duration_ms) / 1000) AS max_s,
+       round(max(memory_usage) / 1073741824, 2) AS max_gib,
+       round(sum(read_bytes) / pow(1024, 3)) AS gib_read,
+       countIf(exception_code != 0) AS failed
+FROM clusterAllReplicas('default', merge('system', '^query_log(_\\d+)?$'))
+WHERE event_date >= toDate('<start>') AND event_time >= toDateTime('<start>')
+  AND type != 'QueryStart' AND is_initial_query AND user = currentUser()
+```
+
+Put one line per service under the blind spots: "This read: N queries, N CPU-seconds, heaviest
+N CPU-seconds and N GiB". If the same login is shared with people or other tools, the count
+includes them; say so.

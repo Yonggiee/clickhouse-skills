@@ -40,6 +40,35 @@ its own work:
 - If the user later asks how the prediction compares to reality, that's a separate step they
   start. Don't offer ground truth you went and looked up.
 
+## Stay light on the services you read
+
+The services are in production while you read them. A system-log scan competes with real
+queries for the same vCPU and memory, and when a replica hits its total memory limit
+ClickHouse stops one of the running queries, which may be a production one. So:
+
+- **Cap every pass.** End each query with
+  `SETTINGS max_threads = 2, max_memory_usage = 2147483648, max_execution_time = 120, priority = 10`
+  (`max_threads = 4` on replicas of 16 vCPU or more). A capped pass takes longer (one test:
+  10 s instead of 7 s) but can't take a replica's CPU, and it fails itself instead of pushing
+  a production query over the limit. If the service refuses the settings (`readonly = 1`),
+  shrink every window instead and say so. A pass that hits a cap is a sign to shrink its
+  window, not to raise the cap.
+- **One pass at a time per service.** Run passes on different services in parallel, never
+  several on the same service.
+- **Check the headroom first** (Q0b). If a replica rests within ~4 GiB of its memory limit,
+  or its CPU is above 75% of its vCPU right now, run only the 24 h passes and skip the heavy
+  ones: multi-day scans of rotated logs (Q0's rotated listing, 7-day Q3, Q7, Q8), Q11h,
+  `system.filesystem_cache`, and Q11j's job sizing. List what you skipped as a blind spot.
+- **Avoid its busy hours.** Don't start the heavy passes during a peak the 24 h CPU chart
+  shows (a nightly batch, a business-hours rush).
+- **Report what the read cost** (Q12): total CPU-seconds, the heaviest single query and its
+  memory, per service, as a line under the blind spots.
+
+For scale: a full run of this skill on a busy writer cost about 270 CPU-seconds over
+48 queries, but single uncapped queries took up to 54 CPU-seconds, 118 s and 21 threads
+on 8 vCPU replicas, at up to 1.1 GiB on a replica already near its memory limit. The burst is
+the risk, not the total.
+
 ## Step 0: Connect
 
 The user names the service, or you ask which one. Then pick the first path that works:
@@ -73,7 +102,8 @@ Probe with the coverage query (Q0 in [references/queries.md](references/queries.
   cluster is `default` and each replica keeps its own log. When replicas restart often, the
   logs rotate: read them with `merge('system', '^<log>(_\\d+)?$')`.
 - Don't run heavy scans (rotated-log history, `system.filesystem_cache`) on a service that
-  is already CPU-saturated.
+  is already CPU-saturated or near its memory limit (see "Stay light on the services you
+  read").
 
 **Platform noise.** On ClickHouse Cloud, users ending in `-internal` and the empty user `''`
 are the vendor's control plane. Count them once in a "platform" bucket, then exclude them
@@ -82,11 +112,13 @@ with `user NOT LIKE '%-internal' AND user != ''`.
 ## Step 2: Run the passes
 
 Run them from [references/queries.md](references/queries.md). Each pass answers one
-question. Run independent ones in parallel.
+question. Run passes on different services in parallel; on one service, run them one at a
+time, each with the budget settings above.
 
 | Pass | Question it answers |
 |---|---|
 | Q0 Coverage | How many replicas, which version, how far back the log goes, how often it rotates |
+| Q0b Headroom | How close each replica is to its memory limit and CPU right now, so you know which heavy passes to skip |
 | Q1 Actors | Who connects: users × client libraries × interfaces × client IPs (private vs public) |
 | Q2 Service tags | Which named services sit behind a shared user (`log_comment`, leading `/* ... */` comments) |
 | Q3 Writes | Which tables are written, by whom, how often, in what batch size, sync or async. Plus the standard per-writer stats |
@@ -97,7 +129,8 @@ question. Run independent ones in parallel.
 | Q8 Change | DDL, mutations, `OPTIMIZE`, `EXCHANGE`, `TRUNCATE`: migrations and backfills |
 | Q9 Health | Errors per actor, and the heaviest query shapes |
 | Q10 Writer | What stops the writer scaling down: real CPU and RAM per replica, view cost and spikes, merges by kind, parts per second and batching, storage health, chart series |
-| Q11 Readers | What stops each reader scaling down: the size it ran at, the autoscaler's view, query shapes by total and per-run cost, what runs at each peak, cache hits and risk, example queries, whether it can idle |
+| Q12 Cost | What this read cost each service: queries, CPU-seconds, the heaviest query and its memory |
+| Q11 Readers | What stops each reader scaling down: the size it ran at, the autoscaler's view, query shapes by total and per-run cost, what runs at each peak, cache hits and risk, example queries, whether it can idle. Q11j (sizes outside the configured range, and the size each run of a job got) applies to the writer too |
 
 After a pass, drill into anything surprising with the `normalized_query_hash` and one sample
 `query` (truncated). Keep result sets small: aggregate, `LIMIT`, and never select whole
@@ -182,6 +215,10 @@ Tag every claim with a confidence:
   3-hour peak stays under 37.5% of the vCPU, and takes whichever of CPU and memory asks for
   more (Q11e). Spikes longer than a few minutes therefore set the size; a quiet average
   doesn't help, and a one-minute blip doesn't count.
+- The size can **leave the configured range**: a scale-up that starts at the same time every
+  day (a schedule), or a range changed inside the window. The services list shows only today's
+  range, so compare every hour's size with it (Q11j). Size above the maximum is paid for
+  whether the load uses it or not.
 - **Measure from the container**, not the query log: CPU from the cgroup metrics, RAM with
   the page cache taken out (Q10a). Query-log CPU misses merges and work outside queries.
 - **Two caches shrink with the replica**: the local disk cache (a fixed amount per vCPU) and
@@ -191,17 +228,32 @@ Tag every claim with a confidence:
 **Then, per service:**
 1. **Size it ran at** against its autoscaling range (Q11a). Sitting at the maximum or the
    minimum all day is the headline.
-2. **What holds it**, from the autoscaler's view (Q11e): its configured minimum, its maximum,
+2. **Sizes outside the range** (Q11j). When the service runs above its configured maximum at
+   fixed times, a job that needs more than the maximum is covered there, not a blocker. Judge
+   the scale-up instead:
+   - the share of the paid vCPU-hours above the maximum that was used;
+   - whether every replica was scaled while the work landed on one (a query runs on one
+     replica, so the others sit near idle at the large size);
+   - how long the size is held against how long the peak lasts;
+   - the busiest replica's 10-minute peak against the size (`peak / 0.53` is what the
+     autoscaler would have chosen), and RAM's peak against the limit.
+
+   Mostly unused paid size is **over-provisioned**: say how much was paid, how much was used
+   and which replicas idled.
+3. **What holds it**, from the autoscaler's view (Q11e): its configured minimum, its maximum,
    steady load, or a spiking job. Name the job; a 3-hour window without it that falls under
    the scale-down line proves it.
-3. **What would bind next**: RAM's peak plus ~10% (the autoscaler's memory headroom isn't
-   published), the biggest single query (Q11b), and the cache risk (Q11f, Q11h).
-4. **Fill the checklist** for that service ([references/page.md](references/page.md)): each
+4. **What would bind next**: RAM's peak plus ~10% (the autoscaler's memory headroom isn't
+   published), the biggest single query (Q11b), and the cache risk (Q11f, Q11h). Before you
+   write that a job can't fit, check the size each of its runs actually got (Q11j): a query
+   bigger than the configured maximum can still finish every day on a scheduled larger size.
+5. **Fill the checklist** for that service ([references/page.md](references/page.md)): each
    row names an actor and a number.
 
 Verdicts are one of: **CPU binds** (steady load), **CPU spikes bind** (a named job),
 **RAM binds**, **minimum binds** (it would shrink if allowed), with **at maximum** added
-when it can't grow either.
+when it can't grow either, and **over-provisioned scale-up** added when Q11j finds paid size
+above the range that the load mostly doesn't use.
 
 Other signals worth reporting:
 - **It never idles** (Q11i): the longest gap between queries is shorter than the idle
@@ -245,5 +297,6 @@ as an artifact; otherwise answer in the terminal with the same sections.
 - **Pods** can't be counted from client IPs behind NAT.
 - **Comparing sizes over time** (cache misses at other sizes) is not a controlled test:
   traffic and query shapes differ between periods.
+- **Passes skipped for headroom**, and what this read cost each service (Q12).
 - **Intent.** The logs show what happens, not why. Name components by evidence, never by
   what you'd expect them to be called, and mark unknown purposes `?`.
