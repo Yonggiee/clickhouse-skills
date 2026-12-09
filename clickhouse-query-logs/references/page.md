@@ -127,10 +127,11 @@ block answers the same question, what stops this service getting smaller, in the
    16 vCPU, following user traffic. RAM is mostly unused: 10–21 of 64 GiB."). Say when it
    sits at its minimum or maximum.
 2. **CPU, RAM and cache block.**
-3. **A day on the service**: two charts.
-4. **What stops it getting smaller**: the checklist, with example queries.
-5. Readers only: a **top queries** table.
-6. One muted line for anything worth knowing that isn't about size (scheduled views owned
+3. **What the autoscaler sees, by 3-hour window**: the full-width bar chart.
+4. **A day on the service**: two charts.
+5. **What stops it getting smaller**: the checklist, with example queries.
+6. Readers only: a **top queries** table.
+7. One muted line for anything worth knowing that isn't about size (scheduled views owned
    by a person's login).
 
 ### CPU, RAM and cache block
@@ -153,29 +154,45 @@ block answers the same question, what stops this service getting smaller, in the
   files; never "unused"), cache hit rate.
 - **Size outside the range** (Q11j), when there is any: when it runs above the maximum, the
   share of the paid vCPU-hours used, and the replicas that idled.
-- **What the autoscaler sees** (Q11e): the 3-hour CPU peaks as bars, one per window,
-  labelled with the window's start time and its peak in cores. Draw the autoscaler's
-  thresholds so a reader needs no other text to read the chart:
-  - Two dashed lines, each labelled on the chart with its percentage, its value in cores and
-    what it does, e.g. on 8 vCPU **"75% · 6.0 cores · scales up above"** and **"37.5% · 3.0
-    cores · scales down only below"**. Give the scale-down line the same weight and colour
-    strength as the scale-up line; never leave it a faint or unlabelled rule.
-  - A solid line at the replica's vCPU, labelled e.g. **"8 vCPU · current size"**.
-  - Shade the three bands faintly and name them at the edge: "shrinks", "holds", "grows".
-  - A bar measured at a different size (a scheduled scale-up) says the size it ran at, and
-    is read against that size's lines, not these. A window the read only partly covers says
-    "partial".
-
-  Under the chart, say what the peak asks for (peak / 0.53 vCPU, at 4 GiB each) against the
-  autoscaling range,
-  what holds the size (minimum, maximum, steady load, or a named spiking job), and what RAM
-  would need next. Not a "one size down" line: the checklist says what blocks it.
+- **What the autoscaler sees** (Q11e): what the peak asks for (peak / 0.53 vCPU, at 4 GiB
+  each) against the autoscaling range, what holds the size (minimum, maximum, steady load, or
+  a named spiking job), and what RAM would need next. Not a "one size down" line: the
+  checklist says what blocks it. The chart for it goes below the block (next section).
 - **Cache risk if it scales down** (High, Low or None) and why. Back a High with evidence
   (Q11h), strongest first: the service's own miss rate at other sizes it has run at, shown
   as a size-versus-miss table with what differs between the periods; how much of what the
   cache holds is reread; turnover.
 - One short note for anything the numbers need (CPU outside queries from Q11d, a peak that
   happened once).
+
+### What the autoscaler sees, by 3-hour window
+
+One bar chart per service, at the full width of the deep dive under its own heading, never
+squeezed into the half-width CPU/RAM block. One line above it says what a bar is ("the
+busiest replica's highest 10-minute CPU median in one 3-hour window, UTC") and which size the
+lines are drawn for. Draw it so a reader needs no other text:
+
+- **Bars**, one per window, with the peak in cores above each bar.
+- **Window labels** under each bar as the UTC range it covers (`09–12`, `21–00`), never a
+  bare start hour. Under those, a bracket per day naming the date (`8 Dec`, `9 Dec`), so a
+  chart that crosses midnight reads as two days. A window the read only partly covers shows
+  its real edge (`08:25–09`, `06–08:25`), says "partial window" and is drawn lighter with a
+  dashed outline.
+- **The autoscaler's lines**, for the size most windows ran at:
+  - two dashed lines of the same weight and colour strength, never a faint or unlabelled
+    rule: **"75% · 6 cores"** over "scales up above", and **"37.5% · 3 cores"** over "scales
+    down only below" (on 8 vCPU);
+  - a solid line at the replica's vCPU, **"8 vCPU · current size"**.
+
+  Put these labels in a gutter to the right of the bars (about a fifth of the width), each
+  just above its line, so they never cover a bar or its value.
+- **Bands**, faintly shaded, named in the left gutter: "grows", "holds", "shrinks".
+- **A bar measured at a different size** (a scheduled scale-up, a resize mid-window) gets
+  its own short lines across it for that size, the label "ran at 16 vCPU" above it, and its
+  value inside the top of the bar so the two labels don't collide. The global lines skip it.
+- **Room**: make it tall enough that the labels of neighbouring lines don't touch (on a
+  chart whose top is about twice the size, roughly 390 units tall at 960 wide), and let it
+  scroll sideways inside its own box below ~640 px rather than shrink the text.
 
 ### A day on the service
 
