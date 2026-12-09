@@ -17,6 +17,12 @@ Conventions:
 - `BUDGET` = `SETTINGS max_threads = 2, max_memory_usage = 2147483648, max_execution_time = 120, priority = 10`.
   Append it to every pass (`max_threads = 4` on replicas of 16 vCPU or more); the queries below
   leave it out to stay short. See SKILL.md, "Stay light on the services you read".
+- **Per replica means the `hostname` column**, never `hostName()`. Every resize replaces the
+  replicas, and their log rows stay readable under their own name. `hostName()` is the
+  replica answering the query now, so grouping by it merges old and new replicas: on a writer
+  replaced three times in one night it showed 30 vCPU all night when the work had run on
+  16 vCPU, and half the paid vCPU-hours were missing. Keep `hostName()` only for what is live
+  now (`system.filesystem_cache`) or as the number of replicas serving at once (a divisor).
 - Swap the time filter as needed. Keep it first in `WHERE`.
 - Don't name an alias `sample`, `final` or other keywords. The parser rejects them.
 - Grafana caps results at 1000 rows and may cap execution at ~14 s. If a pass times out,
@@ -66,7 +72,7 @@ at about 90% of the replica's memory, so `headroom_gib` is what is left before s
 stopped.
 
 ```sql
-SELECT hostName() AS h,
+SELECT hostname AS h,
        maxIf(value, metric = 'CGroupMaxCPU') AS vcpu,
        round(avgIf(value, metric = 'CGroupUserTime') + avgIf(value, metric = 'CGroupSystemTime'), 1) AS cores_now,
        round(maxIf(value, metric = 'CGroupMemoryTotal') / 1073741824) AS replica_gib,
@@ -469,7 +475,7 @@ Query CPU from `query_log` misses merges and background work. The cgroup metrics
 
 ```sql
 WITH m AS (
-  SELECT hostName() AS h, toStartOfMinute(event_time) AS t,
+  SELECT hostname AS h, toStartOfMinute(event_time) AS t,
          avgIf(value, metric = 'CGroupUserTime') + avgIf(value, metric = 'CGroupSystemTime') AS cores
   FROM AMLOG
   WHERE event_date >= today() - 1 AND event_time >= now() - INTERVAL 24 HOUR
@@ -619,7 +625,7 @@ reads the live and rotated tables together; check with Q0 that the window is cov
 ```sql
 WITH toDateTime('2026-01-01 00:00:00') AS t0,
 m AS (
-  SELECT hostName() AS h, toStartOfMinute(event_time) AS t,
+  SELECT hostname AS h, toStartOfMinute(event_time) AS t,
          avgIf(value, metric = 'CGroupUserTime') + avgIf(value, metric = 'CGroupSystemTime') AS cores
   FROM clusterAllReplicas('default', merge('system', '^asynchronous_metric_log(_\\d+)?$'))
   WHERE event_date >= toDate(t0) AND event_time >= t0 AND event_time < t0 + INTERVAL 24 HOUR
@@ -766,7 +772,7 @@ likewise; the merge can take a minute.
 
 ```sql
 SELECT toStartOfHour(event_time) AS hr,
-       uniqExact(hostName()) AS replicas,
+       uniqExact(hostname) AS replicas,
        maxIf(value, metric = 'CGroupMaxCPU') AS vcpu,
        round(maxIf(value, metric = 'CGroupMemoryTotal') / 1073741824) AS gib
 FROM AMLOG
@@ -774,6 +780,10 @@ WHERE event_date >= today() - 1 AND event_time >= now() - INTERVAL 24 HOUR
   AND metric IN ('CGroupMaxCPU', 'CGroupMemoryTotal')
 GROUP BY hr ORDER BY hr
 ```
+
+`replicas` counts every replica that logged in the hour, so an hour with a resize shows the
+old and new sets together (up to double). More replicas than the service has means it was
+resized: list that hour by `hostname` to see each set's size and time span.
 
 Compare with the service's autoscaling range (`minReplicaMemoryGb`, `maxReplicaMemoryGb` from the
 services list). A service at its maximum all day is the headline: it can't shrink, and if
@@ -808,7 +818,7 @@ caller and the main table, not by the hash.
 Find the peaks first, then look at the queries running on that replica at that moment:
 
 ```sql
-SELECT hostName() AS h, toStartOfHour(event_time) AS hr,
+SELECT hostname AS h, toStartOfHour(event_time) AS hr,
        argMax(event_time, CurrentMetric_MemoryTracking - CurrentMetric_PageCacheBytes) AS peak_at,
        round(max(CurrentMetric_MemoryTracking - CurrentMetric_PageCacheBytes) / 1073741824, 1) AS gib
 FROM MLOG
@@ -820,6 +830,7 @@ GROUP BY h, hr ORDER BY gib DESC LIMIT 10
 SELECT log_comment, query_start_time, query_duration_ms, round(memory_usage / 1073741824, 1) AS gib
 FROM QLOG
 WHERE event_date >= today() - 1 AND type IN ('QueryFinish', 'ExceptionWhileProcessing')
+  AND hostname = '<h>'
   AND query_start_time <= toDateTime('<peak_at>') AND event_time >= toDateTime('<peak_at>')
 ORDER BY memory_usage DESC LIMIT 5
 ```
@@ -851,7 +862,7 @@ vCPU and down only when the 3-hour peak is under 37.5%. Reproduce its CPU signal
 
 ```sql
 WITH m AS (
-  SELECT hostName() AS h, toStartOfMinute(event_time) AS t,
+  SELECT hostname AS h, toStartOfMinute(event_time) AS t,
          avgIf(value, metric = 'CGroupUserTime') + avgIf(value, metric = 'CGroupSystemTime') AS cores
   FROM clusterAllReplicas('default', merge('system', '^asynchronous_metric_log(_\\d+)?$'))
   WHERE event_date >= today() - 1 AND event_time >= now() - INTERVAL 24 HOUR
@@ -965,12 +976,12 @@ sizes, and the rotated logs often go back weeks. This is the strongest evidence:
 
 ```sql
 WITH sz AS (
-  SELECT hostName() AS h, toStartOfHour(event_time) AS hr, max(value) AS vcpu
+  SELECT hostname AS h, toStartOfHour(event_time) AS hr, max(value) AS vcpu
   FROM clusterAllReplicas('default', merge('system', '^asynchronous_metric_log(_\\d+)?$'))
   WHERE event_date >= today() - 40 AND metric = 'CGroupMaxCPU'
   GROUP BY h, hr),
 mx AS (
-  SELECT hostName() AS h, toStartOfHour(event_time) AS hr,
+  SELECT hostname AS h, toStartOfHour(event_time) AS hr,
          sum(ProfileEvent_CachedReadBufferReadFromSourceBytes) AS miss,
          sum(ProfileEvent_CachedReadBufferReadFromCacheBytes) AS hit,
          sum(ProfileEvent_OSReadBytes) AS osb, sum(ProfileEvent_OSReadChars) AS osc
@@ -1048,7 +1059,7 @@ evening it started.
 ```sql
 WITH 8 AS max_vcpu,
 c AS (
-  SELECT hostName() AS h, toStartOfMinute(event_time) AS t,
+  SELECT hostname AS h, toStartOfMinute(event_time) AS t,
          avgIf(value, metric = 'CGroupUserTime') + avgIf(value, metric = 'CGroupSystemTime') AS cores,
          maxIf(value, metric = 'CGroupMaxCPU') AS vcpu
   FROM clusterAllReplicas('default', merge('system', '^asynchronous_metric_log(_\\d+)?$'))
@@ -1056,7 +1067,7 @@ c AS (
     AND metric IN ('CGroupUserTime', 'CGroupSystemTime', 'CGroupMaxCPU')
   GROUP BY h, t),
 m AS (
-  SELECT hostName() AS h, toStartOfMinute(event_time) AS t,
+  SELECT hostname AS h, toStartOfMinute(event_time) AS t,
          max(CurrentMetric_MemoryTracking - CurrentMetric_PageCacheBytes) / 1073741824 AS ram
   FROM clusterAllReplicas('default', merge('system', '^metric_log(_\\d+)?$'))
   WHERE event_date >= today() - 3
@@ -1085,8 +1096,11 @@ Reading it:
   single step, above the maximum before some hour and never after, is a **range that was
   changed** in the window. Rotated logs reach back further than the services list: say which
   it is, and that the logs don't say who set it.
+- Each set of replicas is its own row, since every resize brings new `hostname`s. Read the
+  rows in `from_t` order to see the sequence (8 Dec: 3 × 30 vCPU at 22:01, 3 × 16 at 22:19,
+  3 × 30 at 22:59). Rows that overlap by a few minutes are a handover; both sets are running.
 - `core_hours_used / vcpu_hours_paid` is the share used. Sum the paid and used hours over the
-  replicas for the total.
+  rows for the total.
 - One replica with a high `peak_med10` and the others low means the work lands on one
   replica: a query runs on one replica, but every replica gets scaled.
 - `peak_med10 / 0.53` is the size the autoscaler would choose for the busiest replica. A
@@ -1095,8 +1109,7 @@ Reading it:
 - Scales over 3 days in about a minute on a busy writer. Keep the window short.
 
 **The size each run of a job got.** Before writing that a job can't fit, join its runs to the
-size of the replica they ran on. Use the `hostname` column on both logs, not `hostName()`: a
-replica that has since been replaced still has rows under its old name.
+size of the replica they ran on, by `hostname` on both logs (see Conventions).
 
 ```sql
 WITH runs AS (

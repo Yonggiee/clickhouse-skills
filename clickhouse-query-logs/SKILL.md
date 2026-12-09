@@ -101,6 +101,9 @@ Probe with the coverage query (Q0 in [references/queries.md](references/queries.
 - Wrap tables as `clusterAllReplicas('default', system.<log>)`. On ClickHouse Cloud the
   cluster is `default` and each replica keeps its own log. When replicas restart often, the
   logs rotate: read them with `merge('system', '^<log>(_\\d+)?$')`.
+- **Group per replica by the `hostname` column, never `hostName()`.** Each resize replaces
+  the replicas; `hostName()` is whichever replica answers now and merges old and new ones,
+  which hides what size the work really ran at (see Conventions in queries.md).
 - Don't run heavy scans (rotated-log history, `system.filesystem_cache`) on a service that
   is already CPU-saturated or near its memory limit (see "Stay light on the services you
   read").
